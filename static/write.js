@@ -97,6 +97,7 @@ async function openDraft(id){
   const d = await api(`/api/drafts/${id}`);
   if (d.detail){ chip('document not found', true); return; }
   docEl.innerHTML = d.html || '';
+  normaliseLists(docEl);              // repair lists stored by an older build (stray nested <ol>)
   titleEl.value = d.title || '';
   $('#words').textContent = `${countWords(docEl.innerText)} words`;
   $('#path').textContent = `draft #${d.id}`;
@@ -128,8 +129,13 @@ document.querySelectorAll('#toolbar [data-cmd]').forEach(b => {
   b.onmousedown = e => e.preventDefault();          // keep the selection
   b.onclick = () => {
     docEl.focus();
-    const arg = b.dataset.arg;
-    document.execCommand(b.dataset.cmd, false, arg || null);
+    const arg = b.dataset.arg, cmd = b.dataset.cmd;
+    if (cmd === 'indent' || cmd === 'outdent'){    // lists only: normalised, see nest()
+      if (!nest(cmd === 'indent' ? 1 : -1)) chip('put the cursor in a list item first', true);
+      refreshToolbar();
+      return;
+    }
+    document.execCommand(cmd, false, arg || null);
     scheduleSave(); refreshToolbar();
   };
 });
@@ -141,12 +147,146 @@ function refreshToolbar(){
     b.classList.toggle('on', !!on);
   });
 }
-document.addEventListener('selectionchange', () => { if (document.activeElement === docEl) refreshToolbar(); });
+document.addEventListener('selectionchange', () => { if (document.activeElement === docEl){ refreshToolbar(); refreshListType(); } });
 docEl.addEventListener('input', scheduleSave);
 docEl.addEventListener('blur', () => flush());
 docEl.addEventListener('keydown', e => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's'){ e.preventDefault(); flush(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's'){ e.preventDefault(); flush(); return; }
+  // Tab inside a list nests it one level, Shift+Tab lifts it back — the keyboard way to build the
+  // outline without reaching for the toolbar. Outside a list Tab keeps its normal focus behaviour.
+  if (e.key === 'Tab' && listItemAtCaret()){
+    e.preventDefault();
+    nest(e.shiftKey ? -1 : 1);
+  }
 });
+
+/* ---------- lists: nesting and the marker of each level ---------- */
+function nodeAtCaret(){
+  const sel = getSelection();
+  if (!sel.rangeCount) return null;
+  let n = sel.getRangeAt(0).startContainer;
+  if (n.nodeType === 3) n = n.parentNode;
+  return (n && n.closest && docEl.contains(n)) ? n : null;
+}
+function listItemAtCaret(){
+  const n = nodeAtCaret();
+  return n ? n.closest('li') : null;
+}
+function listAtCaret(){
+  const li = listItemAtCaret();
+  return li ? li.parentElement : null;
+}
+function refreshListType(){
+  const sel = $('#listtype');
+  if (!sel) return;
+  const lst = listAtCaret();
+  sel.value = !lst ? '' : (lst.tagName === 'UL' ? '•' : (lst.getAttribute('type') || '1'));
+}
+/* The marker belongs to the LIST, not the item, so this sets the style of the list holding the
+   caret. Nested levels get their own <ol type=…>, which is why item 2's sub-items can be i/ii while
+   item 4's are a/b. */
+function applyListType(kind){
+  if (!kind) return;
+  docEl.focus();
+  let li = listItemAtCaret();
+  if (!li && lastRange){
+    const s = getSelection(); s.removeAllRanges(); s.addRange(lastRange);
+    li = listItemAtCaret();
+  }
+  if (!li){ chip('put the cursor in a list item first', true); return; }
+  let list = li.parentElement;
+  const ordered = kind !== '•';
+  if (ordered !== (list.tagName === 'OL')){
+    document.execCommand(ordered ? 'insertOrderedList' : 'insertUnorderedList');
+    const now = listItemAtCaret();
+    list = now ? now.parentElement : list;
+  }
+  if (list.tagName === 'OL'){
+    if (kind === '1') list.removeAttribute('type'); else list.setAttribute('type', kind);
+  } else {
+    list.removeAttribute('type');
+  }
+  scheduleSave();
+  refreshListType();
+}
+/* Chrome's execCommand('indent') emits a nested list as a SIBLING of the <li> it belongs under
+   (`<ol><li>a</li><ol>…</ol></ol>`), which is invalid HTML and loses the items on export.
+   Moving every stray list into the preceding item keeps the structure real at any depth.
+   The move destroys the caret (it lives in a text node that gets re-parented), so the position is
+   captured first and put back afterwards — without this, typing after Tab lands in the wrong item. */
+function caretSnapshot(){
+  const sel = getSelection();
+  if (!sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  let n = r.startContainer;
+  if (n.nodeType === 3) n = n.parentNode;
+  const li = n && n.closest ? n.closest('li') : null;
+  if (!li) return null;
+  const pre = document.createRange();
+  pre.setStart(li, 0);
+  pre.setEnd(r.startContainer, r.startOffset);
+  return {li, offset: pre.toString().length};
+}
+function caretRestore(snap){
+  if (!snap || !snap.li || !docEl.contains(snap.li)) return;
+  const walker = document.createTreeWalker(snap.li, NodeFilter.SHOW_TEXT);
+  let left = snap.offset, node = null;
+  while ((node = walker.nextNode())){
+    if (left <= node.nodeValue.length) break;
+    left -= node.nodeValue.length;
+  }
+  const r = document.createRange();
+  if (node) r.setStart(node, Math.min(left, node.nodeValue.length));
+  else r.selectNodeContents(snap.li);
+  r.collapse(true);
+  const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+}
+function normaliseLists(root){
+  let moved = 0;
+  for (let pass = 0; pass < 4; pass++){
+    let changed = 0;
+    // outdent sometimes leaves an <li> directly inside another <li>; hoist it to the sibling level
+    for (const li of [...root.querySelectorAll('li')]){
+      const parent = li.parentElement;
+      if (parent && parent.tagName === 'LI' && parent.parentElement){
+        parent.parentElement.insertBefore(li, parent.nextSibling);
+        changed++;
+      }
+    }
+    // a nested list emitted beside its <li> belongs inside it
+    for (const list of [...root.querySelectorAll('ul, ol')]){
+      let prev = null;
+      for (const child of [...list.children]){
+        if (child.tagName === 'UL' || child.tagName === 'OL'){
+          if (prev) prev.appendChild(child);
+          else list.parentNode.insertBefore(child, list);
+          changed++;
+        } else if (child.tagName === 'LI'){
+          prev = child;
+        }
+      }
+    }
+    moved += changed;
+    if (!changed) break;
+  }
+  // indent/outdent can leave an empty list shell behind; it renders as a stray marker line
+  for (const list of [...root.querySelectorAll('ul, ol')]){
+    if (!list.querySelector('li')) list.remove();
+  }
+  return moved;
+}
+function nest(dir){
+  if (!listItemAtCaret()) return false;
+  const snap = caretSnapshot();
+  document.execCommand(dir > 0 ? 'indent' : 'outdent');
+  normaliseLists(docEl);
+  caretRestore(snap);
+  scheduleSave();
+  refreshListType();
+  return true;
+}
+$('#listtype').onmousedown = () => rememberRange();       // keep the caret we are about to restyle
+$('#listtype').onchange = e => applyListType(e.target.value);
 docEl.addEventListener('paste', e => {
   // paste as plain paragraphs: Word/Google Docs HTML never reaches the sanitiser in the first place
   e.preventDefault();

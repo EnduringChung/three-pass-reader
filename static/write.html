@@ -17,6 +17,8 @@
   #toolbar button { padding: 4px 8px; font-size: 13px; }
   #toolbar button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
   #toolbar .sep { width: 1px; height: 20px; background: var(--border); margin: 0 3px; }
+  #toolbar select { padding: 3px 4px; font-size: 12px; background: var(--panel2); color: var(--fg);
+                    border: 1px solid var(--border); border-radius: 6px; max-width: 96px; }
   #titlebar { padding: 8px 12px; border-bottom: 1px solid var(--border); }
   #titlebar input { font-size: 16px; border: 0; background: transparent; }
   #editor { flex: 1 1 auto; overflow: auto; padding: 18px 24px 120px; }
@@ -24,6 +26,14 @@
   #doc h1 { font-size: 26px; margin: 18px 0 8px; } #doc h2 { font-size: 21px; margin: 16px 0 6px; }
   #doc h3 { font-size: 17px; margin: 14px 0 4px; }
   #doc ul, #doc ol { margin: 8px 0 8px 24px; } #doc li { margin: 2px 0; }
+  /* every level is a real nested list, so the indent comes from structure, not inline margins
+     (the sanitiser drops style on lists on purpose) */
+  #doc li > ul, #doc li > ol { margin: 2px 0 2px 20px; }
+  /* `s` is required: HTML matches [type="a"] and [type="A"] case-insensitively, so without it
+     the last rule wins and every lower-case marker renders upper-case */
+  #doc ol[type="1"] { list-style-type: decimal; }
+  #doc ol[type="a" s] { list-style-type: lower-alpha; } #doc ol[type="A" s] { list-style-type: upper-alpha; }
+  #doc ol[type="i" s] { list-style-type: lower-roman; } #doc ol[type="I" s] { list-style-type: upper-roman; }
   #doc blockquote { border-left: 3px solid var(--border); margin: 10px 0; padding: 4px 12px; color: var(--muted); }
   #doc figure { margin: 14px 0; } #doc img { max-width: 100%; border-radius: 4px; }
   #doc figcaption { font-size: 13px; color: var(--muted); margin-top: 4px; }
@@ -85,6 +95,17 @@
       <span class="sep"></span>
       <button data-cmd="insertUnorderedList" title="Bullet list">• list</button>
       <button data-cmd="insertOrderedList" title="Numbered list">1. list</button>
+      <button data-cmd="indent" title="Nest one level (Tab)">⇥</button>
+      <button data-cmd="outdent" title="Un-nest one level (Shift+Tab)">⇤</button>
+      <select id="listtype" title="Marker style of the list at the cursor">
+        <option value="">marker…</option>
+        <option value="1">1.</option>
+        <option value="a">a.</option>
+        <option value="A">A.</option>
+        <option value="i">i.</option>
+        <option value="I">I.</option>
+        <option value="•">•</option>
+      </select>
       <button data-cmd="formatBlock" data-arg="blockquote" title="Quote">❝</button>
       <button data-cmd="insertHorizontalRule" title="Divider">―</button>
       <button id="btn-link" title="Add or edit a link (Ctrl+click a link to open it)">🔗 Link</button>
@@ -113,6 +134,6 @@
 </div>
 <input type="file" id="imgfile" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
 
-<script src="/static/write.js?v=10"></script>
+<script src="/static/write.js?v=13"></script>
 </body>
 </html>

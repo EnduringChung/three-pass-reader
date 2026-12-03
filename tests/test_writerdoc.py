@@ -74,3 +74,38 @@ def test_markdown_export_keeps_structure():
     assert "**bold**" in md and "(A, 2020)" in md
     assert "- one" in md and "- two" in md
     assert "![Fig 1](/drafts/1/img-001.png)" in md or "![](" in md
+
+
+# ---------- nested lists ----------
+
+def test_ordered_list_type_and_start_survive_sanitising():
+    out = wd.sanitize('<ol type="i"><li>a</li></ol><ol start="4" type="a"><li>b</li></ol>')
+    assert 'type="i"' in out and 'type="a"' in out and 'start="4"' in out
+    # arbitrary values are not CSS opportunities: only the five HTML list types are list markers
+    assert "type=" not in wd.sanitize('<ol type="lower-roman"><li>a</li></ol>')
+    assert "start=" not in wd.sanitize('<ol start="3x"><li>a</li></ol>')
+    assert "style" not in wd.sanitize('<ol style="margin-left:40px"><li>a</li></ol>')
+
+
+def test_nested_lists_keep_their_own_marker_at_every_depth():
+    html = ('<ol><li>item 1</li><li>item 2'
+            '<ol type="i"><li>Item I</li><li>Item II</li></ol></li>'
+            '<li>item 3<ol type="I"><li>item I'
+            '<ol type="a"><li>item a<ul><li>item bullet</li></ul></li></ol></li></ol></li>'
+            '<li>item 4<ol type="a"><li>item a</li><li>item b</li></ol></li></ol>')
+    md = wd.to_markdown(wd.sanitize(html))
+    assert md.startswith("1. item 1\n2. item 2\n   i. Item I\n   ii. Item II\n3. item 3\n")
+    assert "\n   I. item I\n      a. item a\n         - item bullet\n" in md
+    assert "\n4. item 4\n   a. item a\n   b. item b\n" in md
+
+
+def test_nested_list_beside_its_item_still_exports():
+    """Chrome's execCommand('indent') emits the sublist as a sibling of <li>; its items must survive
+    the export instead of being dropped with the stray element."""
+    md = wd.to_markdown("<ol><li>one</li><ol type=\"I\"><li>sub</li></ol><li>two</li></ol>")
+    assert md.startswith("1. one\n   I. sub\n2. two\n")
+
+
+def test_markdown_keeps_running_numbers_and_inline_formatting_in_items():
+    md = wd.to_markdown("<ol start=\"3\"><li>a <strong>bold</strong></li><li>b</li></ol>")
+    assert md.startswith("3. a **bold**\n4. b\n")

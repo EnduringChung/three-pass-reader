@@ -26,9 +26,14 @@ ALLOWED_ATTRS = {
     "span": {"style"},
     "div": {"style"},
     "p": {"style"},
+    # ordered lists carry their marker style: 1 / a / A / i / I. `start` survives a split list so
+    # the second half keeps counting instead of restarting at 1.
+    "ol": {"type", "start"},
     "th": {"colspan", "rowspan"},
     "td": {"colspan", "rowspan"},
 }
+LIST_TYPES = {"1", "a", "A", "i", "I"}
+LIST_START = re.compile(r"^\d{1,4}$")
 STYLE_PROPS = {
     "font-weight": {"bold", "bolder", "normal", "600", "700", "800", "900"},
     "font-style": {"italic", "normal", "oblique"},
@@ -78,6 +83,10 @@ class _Sanitizer(HTMLParser):
             if k in ("src", "href"):
                 if BAD_URL.match(v) or not SAFE_URL.match(v.strip()):
                     continue
+            if tag == "ol" and k == "type" and v.strip() not in LIST_TYPES:
+                continue                                  # arbitrary CSS/JS never reaches a list marker
+            if tag == "ol" and k == "start" and not LIST_START.match(v.strip()):
+                continue
             kept.append(f'{k}="{html.escape(v, quote=True)}"')
         return (" " + " ".join(kept)) if kept else ""
 
@@ -164,8 +173,6 @@ def to_markdown(safe_html, base_url=""):
     md = re.sub(r"(?is)<img[^>]*src=\"([^\"]+)\"[^>]*/?>", r"\n![](\1)\n", md)
     md = re.sub(r"(?is)<figcaption[^>]*>(.*?)</figcaption>", r"\n*\1*\n", md)
     md = re.sub(r"(?is)<table[^>]*>(.*?)</table>", _table_md, md)
-    md = re.sub(r"(?is)<li[^>]*>(.*?)</li>", lambda m: "- " + _strip(m.group(1)) + "\n", md)
-    md = re.sub(r"(?is)</?(ul|ol)[^>]*>", "\n", md)
     md = re.sub(r"(?is)<blockquote[^>]*>(.*?)</blockquote>", r"\n> \1\n", md)
     md = re.sub(r"(?is)<hr[^>]*>", "\n---\n", md)
     md = re.sub(r"(?is)<strong[^>]*>(.*?)</strong>", r"**\1**", md)
@@ -175,10 +182,148 @@ def to_markdown(safe_html, base_url=""):
     md = re.sub(r"(?is)<cite[^>]*>(.*?)</cite>", r"\1", md)
     md = re.sub(r"(?is)</?(p|div|span|code|pre)[^>]*>", "\n", md)
     md = re.sub(r"(?is)<br[^>]*/?>", "\n", md)
+    # lists last: nested items need the surrounding paragraph tags gone before they are measured
+    md = _lists_to_md(md)
     md = _strip_tags_keep_newlines(md)
-    md = re.sub(r"[ \t]+", " ", md)
+    md = _squeeze_lines(md)
     md = re.sub(r"\n{3,}", "\n\n", md)
     return md.strip() + "\n"
+
+
+# ---------- nested lists (markdown) ----------
+
+class _Tree(HTMLParser):
+    """Tiny node tree over already-sanitised HTML — lists need structure, not a regex."""
+
+    VOID = {"br", "hr", "img"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.root = {"tag": "#root", "attrs": {}, "children": []}
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = {"tag": tag.lower(), "attrs": dict(attrs), "children": []}
+        self.stack[-1]["children"].append(node)
+        if tag.lower() not in self.VOID:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i]["tag"] == tag:
+                del self.stack[i:]
+                return
+
+    def handle_data(self, data):
+        self.stack[-1]["children"].append({"tag": "#text", "data": data, "attrs": {}, "children": []})
+
+
+_ROMAN = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+          (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+
+
+def _roman(n):
+    out = ""
+    for value, numeral in _ROMAN:
+        while n >= value:
+            out += numeral
+            n -= value
+    return out or "i"
+
+
+def _alpha(n):
+    return chr(ord("a") + (n - 1) % 26) if n >= 1 else "a"
+
+
+def _marker(kind, n):
+    """The marker text a browser draws for this list type — written out, because markdown has no
+    roman or alpha list syntax. Decimal keeps real numbers so the line reads correctly unrendered."""
+    if kind == "a":
+        return _alpha(n) + "."
+    if kind == "A":
+        return _alpha(n).upper() + "."
+    if kind == "i":
+        return _roman(n) + "."
+    if kind == "I":
+        return _roman(n).upper() + "."
+    return f"{n}."
+
+
+def _lists_to_md(md):
+    """Nested `ul`/`ol` → indented markdown lines, any depth, each list keeping its own marker."""
+    tree = _Tree()
+    tree.feed(md)
+    tree.close()
+    return "".join(_render_block(n, 0) for n in tree.root["children"])
+
+
+def _render_block(node, depth):
+    if node["tag"] in ("ul", "ol"):
+        return _render_list(node, depth)
+    if node["tag"] == "#text":
+        return node.get("data") or ""
+    if node["tag"] in _Tree.VOID:
+        return f'<{node["tag"]}>'
+    inner = "".join(_render_block(c, depth) for c in node["children"])
+    return f'<{node["tag"]}>{inner}</{node["tag"]}>' if inner.strip() else inner
+
+
+def _render_list(node, depth):
+    ordered = node["tag"] == "ol"
+    kind = (node["attrs"].get("type") or "1").strip()
+    indent = "   " * depth
+    try:
+        n = max(1, int((node["attrs"].get("start") or "1").strip()))
+    except ValueError:
+        n = 1
+    lines = []
+    kids = []
+    for child in node["children"]:
+        # a nested list emitted as a sibling of <li> (Chrome's execCommand('indent')) still belongs
+        # to the item above it — otherwise its items vanish from the export
+        if child["tag"] in ("ul", "ol") and kids and kids[-1]["tag"] == "li":
+            kids[-1]["children"].append(child)
+        else:
+            kids.append(child)
+    for li in [c for c in kids if c["tag"] == "li"]:
+        own, nested = [], []
+        for child in li["children"]:
+            if child["tag"] in ("ul", "ol"):
+                nested.append(_render_list(child, depth + 1))
+            else:
+                own.append(_render_item_text(child))
+        text = re.sub(r"\s+", " ", "".join(own)).strip()
+        marker = _marker(kind, n) if ordered else "-"
+        lines.append(f"{indent}{marker} {text}".rstrip())
+        lines.extend(x.rstrip() for x in nested if x.strip())
+        n += 1
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _render_item_text(node):
+    """Item content stays markdown already produced by the inline passes; block wrappers inside an
+    item would otherwise split the line, so they are flattened here."""
+    if node["tag"] == "#text":
+        return node.get("data") or ""
+    if node["tag"] in ("p", "div", "span", "li"):
+        return "".join(_render_item_text(c) for c in node["children"])
+    if node["tag"] in ("img", "hr"):
+        return ""
+    return "".join(_render_item_text(c) for c in node["children"])
+
+
+def _squeeze_lines(md):
+    """Collapse runs of spaces per line, but never the indentation that makes nesting visible."""
+    out = []
+    for line in md.split("\n"):
+        m = re.match(r"[ \t]*", line)
+        lead = m.group(0) if m else ""
+        out.append(lead + re.sub(r"[ \t]+", " ", line[len(lead):]))
+    return "\n".join(out)
 
 
 def _table_md(m):

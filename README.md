@@ -39,7 +39,8 @@ Reachable from another device on your LAN or VPN: `http://<this-host-ip>:8765`.
 
 1. **Library** (`/`) — auto-scans configured folders. *Import* button: rescan,
    add any folder path, or drag-and-drop PDFs (uploads land in
-   `<import_dir>/`).
+   `<import_dir>/`). The strip under the toolbar groups papers into **projects**
+   (see below).
 2. **Read** (`/reader?work=<id>`) — PDF left, notes right. The ⇄ button opens the layout
    menu: PDF left / notes left / PDF top / notes top (remembered per paper); drag the
    divider to resize, panes scroll independently, positions remembered per paper.
@@ -65,6 +66,24 @@ Reachable from another device on your LAN or VPN: `http://<this-host-ip>:8765`.
    figure images, plus a row appended to a dated **copy** of your literature matrix in
    `<exports>/`. The original workbook is only ever read; cells the app has nothing for
    are left blank rather than guessed.
+
+
+## Projects (grouping papers)
+
+A project is a folder for papers — "Notochord review", "Urgent: XYZ replication", "Organoids".
+It is a label, never a container: deleting a project deletes the grouping and nothing else.
+
+- **Create**: `＋ Project` in the library strip. `⋯` on a project tab renames or deletes it.
+- **File one paper**: the 🏷 button on its library row, or in the reader's top bar. Tick as many
+  projects as it belongs to (many-to-many — a paper read for two projects stays one paper).
+- **File many at once**: `☑ Select`, tick papers (or *Select all shown* with a filter applied),
+  pick the project, *Add to project*.
+- **Filter**: click a project tab. `Unfiled` shows what has no project yet, and each row shows its
+  project chips; clicking a chip filters to it.
+- The reader shows the paper's chips next to its title, so you always know which project you are in.
+
+The grouping is stored in `projects` + `work_projects`, so it is covered by ⤓ Backup and survives
+a restore. `/api/papers?project=<id>` is the same filter over HTTP.
 
 
 ## References

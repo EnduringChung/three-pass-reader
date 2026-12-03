@@ -1108,13 +1108,41 @@ async function refsTabSection(){
 
 
 /* ---------- favourite star ---------- */
+let workProjects = [];              // [{id, name}] — projects this paper is filed in
+
 async function loadStar(){
   try {
     const rows = await api('/api/papers');
     const me = rows.find(x => x.id === WORK);
     setStarUI(me ? !!me.starred : false);
+    workProjects = (me && me.projects) || [];
+    renderWorkProjects();
   } catch (e) { /* the star is a convenience; never block the reader on it */ }
 }
+
+function renderWorkProjects(){
+  const el = $('#wproj');
+  if (!el) return;
+  el.innerHTML = '';
+  for (const p of workProjects){
+    const c = document.createElement('span');
+    c.className = 'pchip';
+    c.textContent = p.name;
+    c.title = 'show this project in the library';
+    c.onclick = () => { location = `/?project=${p.id}`; };
+    el.appendChild(c);
+  }
+  const b = $('#btn-proj');
+  if (b) b.classList.toggle('on', workProjects.length > 0);
+}
+
+$('#btn-proj').onclick = () => {
+  ProjectPicker.open($('#btn-proj'), WORK, workProjects.map(x => x.id), {
+    toast,
+    onSaved: () => loadStar(),      // chips and counts come back from the server, not from a guess
+  });
+};
+
 
 function setStarUI(on){
   const b = $('#btn-star');
@@ -1142,6 +1170,16 @@ $('#btn-star').onclick = async () => {
 };
 
 /* ---------- Scratch pad: the writer's editor, one pad per paper ---------- */
+/* The editor's iframe URL carries a fingerprint of write.html/write.js, so an edited editor gets a
+   different URL and cannot be served from a cache. Without it Safari kept a day-old build: the Mac's
+   Scratch tab showed the full writer chrome while the same app on the PC was current. */
+let WRITE_BUILD = null;
+async function writeBuildParam(){
+  if (WRITE_BUILD === null){
+    try { WRITE_BUILD = (await api('/api/build')).write || ''; } catch (e){ WRITE_BUILD = ''; }
+  }
+  return WRITE_BUILD ? '&b=' + encodeURIComponent(WRITE_BUILD) : '';
+}
 async function scratchTabSection(){
   const d = await api(`/api/works/${WORK}/scratch`);
   const wrap = document.createElement('div');
@@ -1162,7 +1200,7 @@ async function scratchTabSection(){
   const frame = document.createElement('iframe');
   frame.style.cssText = 'flex:1 1 auto;min-height:0;width:100%;border:1px solid var(--border);' +
                         'border-radius:6px;background:var(--bg)';
-  frame.src = `/write?id=${d.id}&embed=1`;
+  frame.src = `/write?id=${d.id}&embed=1${await writeBuildParam()}`;
 
   bar.append(label, full);
   wrap.append(bar, frame);
@@ -1198,8 +1236,9 @@ async function writeTabSection(){
   const frame = document.createElement('iframe');
   frame.style.cssText = 'flex:1 1 auto;min-height:0;width:100%;border:1px solid var(--border);' +
                         'border-radius:6px;background:var(--bg)';
+  const buildParam = await writeBuildParam();
   const loadFrame = () => {
-    frame.src = `/write?id=${sel.value}&embed=1`;
+    frame.src = `/write?id=${sel.value}&embed=1${buildParam}`;
     localStorage.setItem('wrtab-draft', sel.value);
   };
   sel.onchange = loadFrame;

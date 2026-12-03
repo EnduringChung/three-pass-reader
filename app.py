@@ -1,5 +1,6 @@
 """Three-Pass Reader — FastAPI app (Phase 1: read -> capture -> find)."""
 import base64
+import hashlib
 import json
 import pathlib
 import re
@@ -56,11 +57,44 @@ db.init(DB_PATH)
 
 
 @app.middleware("http")
-async def no_static_cache(request, call_next):
+async def no_stale_cache(request, call_next):
+    """Nothing here may be served from a browser cache without asking the server first.
+
+    The old rule listed page paths by hand, and `/write` (the editor the reader mounts in an iframe)
+    was never added — so it went out with no Cache-Control at all and clients cached it heuristically.
+    Safari does that aggressively: a stale write.html pulls its own old `write.js?v=N`, the Scratch tab
+    then renders the full writer chrome instead of the embedded editor, and the toolbar is a build
+    behind. Decide by content type, not by a list that has to be remembered.
+    """
     resp = await call_next(request)
-    if request.url.path.startswith("/static") or request.url.path in ("/", "/reader", "/search"):
+    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if ctype == "text/html":
+        # no-store, not no-cache: a page that is merely revalidated can still be reused without a
+        # request for hours, which is exactly how a day-old editor survived in Safari
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+        for h in ("etag", "last-modified"):        # MutableHeaders has no pop()
+            if h in resp.headers:
+                del resp.headers[h]
+    elif request.url.path.startswith("/static") or ctype in (
+            "application/json", "text/javascript", "text/css", "text/markdown"):
         resp.headers["Cache-Control"] = "no-cache"
     return resp
+
+
+@app.get("/api/build")
+def build_stamp():
+    """Fingerprint of the editor page.
+
+    The reader appends it to the iframe URL, so `/write` cannot be served from a cache once it
+    changes — the URL itself differs. This is what stops "the Scratch tab shows an old build on the
+    Mac but the right one on the PC" from coming back after any editor edit.
+    """
+    h = hashlib.sha1()
+    for name in ("write.html", "write.js", "style.css"):
+        p = ROOT / "static" / name
+        st = p.stat()
+        h.update(f"{name}:{st.st_mtime_ns}:{st.st_size}".encode())
+    return {"write": h.hexdigest()[:12]}
 
 
 def conn():
@@ -72,12 +106,81 @@ def q(sql, *args):
 
 
 @app.get("/api/papers")
-def papers():
-    rows = q(
-        "SELECT w.id, w.slug, w.title, w.verdict, w.starred, w.pass1_done, w.pass2_done, "
-        "w.pass3_done, f.id AS file_id, f.path, f.is_active "
-        "FROM works w LEFT JOIN files f ON f.id=w.active_file_id ORDER BY w.title")
-    return [dict(r) for r in rows]
+def papers(project: int | None = None):
+    """Library listing. `?project=` narrows it server-side; the library page filters client-side."""
+    sql = ("SELECT w.id, w.slug, w.title, w.verdict, w.starred, w.pass1_done, w.pass2_done, "
+           "w.pass3_done, f.id AS file_id, f.path, f.is_active "
+           "FROM works w LEFT JOIN files f ON f.id=w.active_file_id")
+    args = ()
+    if project is not None:
+        sql += (" WHERE EXISTS (SELECT 1 FROM work_projects wp "
+                "WHERE wp.work_id=w.id AND wp.project_id=?)")
+        args = (project,)
+    rows = [dict(r) for r in q(sql + " ORDER BY w.title", *args)]
+    by_work = db.projects_by_work(conn())
+    for r in rows:
+        r["projects"] = by_work.get(r["id"], [])
+    return rows
+
+
+# ---------- projects (folders for papers) ----------
+
+class ProjectBody(BaseModel):
+    name: str | None = None
+    note: str | None = None
+
+
+class WorkProjectsBody(BaseModel):
+    project_ids: list[int] = []
+
+
+class ProjectWorksBody(BaseModel):
+    work_ids: list[int] = []
+
+
+@app.get("/api/projects")
+def projects_list():
+    return {"projects": db.list_projects(conn())}
+
+
+@app.post("/api/projects")
+def project_create(body: ProjectBody):
+    try:
+        return db.create_project(conn(), body.name or "", body.note or "")
+    except ValueError as e:
+        return JSONResponse({"detail": str(e)}, status_code=400)
+
+
+@app.patch("/api/projects/{project_id}")
+def project_rename(project_id: int, body: ProjectBody):
+    try:
+        return {"ok": True, **db.rename_project(conn(), project_id, body.name or "")}
+    except ValueError as e:
+        return JSONResponse({"detail": str(e)}, status_code=400)
+
+
+@app.delete("/api/projects/{project_id}")
+def project_delete(project_id: int):
+    unlinked = db.delete_project(conn(), project_id)
+    return {"ok": True, "unlinked": unlinked}
+
+
+@app.put("/api/works/{work_id}/projects")
+def work_projects_set(work_id: int, body: WorkProjectsBody):
+    if not conn().execute("SELECT 1 FROM works WHERE id=?", (work_id,)).fetchone():
+        return JSONResponse({"detail": "no such work"}, status_code=404)
+    ids = db.set_work_projects(conn(), work_id, body.project_ids)
+    return {"ok": True, "project_ids": ids}
+
+
+@app.post("/api/projects/{project_id}/works")
+def project_add_works(project_id: int, body: ProjectWorksBody):
+    """Bulk filing from the library (select several papers -> add to project)."""
+    try:
+        n = db.add_works_to_project(conn(), project_id, body.work_ids)
+    except LookupError as e:
+        return JSONResponse({"detail": str(e)}, status_code=404)
+    return {"ok": True, "added": n, "projects": db.list_projects(conn())}
 
 
 class StarBody(BaseModel):

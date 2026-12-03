@@ -76,6 +76,19 @@ CREATE TABLE IF NOT EXISTS drafts (
   updated_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_drafts_work ON drafts(work_id);
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  note TEXT DEFAULT '',
+  ord INT DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_name ON projects(name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS work_projects (
+  work_id INT NOT NULL, project_id INT NOT NULL,
+  PRIMARY KEY (work_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wp_project ON work_projects(project_id);
 CREATE TABLE IF NOT EXISTS doi_meta (
   doi TEXT PRIMARY KEY,
   json TEXT DEFAULT '',
@@ -179,6 +192,98 @@ def add_file(conn, work_id, path, sha256, label=""):
 
 def get_work(conn, work_id):
     return conn.execute("SELECT * FROM works WHERE id=?", (work_id,)).fetchone()
+
+
+# ---------- projects (folder-like grouping; a paper may sit in several) ----------
+
+def list_projects(conn):
+    rows = conn.execute(
+        "SELECT p.id, p.name, p.note, COUNT(wp.work_id) AS n_works "
+        "FROM projects p LEFT JOIN work_projects wp ON wp.project_id = p.id "
+        "GROUP BY p.id, p.name, p.note ORDER BY p.ord, p.name COLLATE NOCASE").fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_project(conn, name, note=""):
+    """Names are unique case-insensitively; creating an existing name returns it (no duplicate)."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("a project needs a name")
+    row = conn.execute("SELECT id, name FROM projects WHERE name = ? COLLATE NOCASE",
+                       (name,)).fetchone()
+    if row:
+        return {"id": row["id"], "name": row["name"], "created": False}
+    nxt = conn.execute("SELECT COALESCE(MAX(ord), 0) + 1 FROM projects").fetchone()[0]
+    cur = conn.execute("INSERT INTO projects(name, note, ord) VALUES (?,?,?)",
+                       (name[:120], note, nxt))
+    conn.commit()
+    return {"id": cur.lastrowid, "name": name[:120], "created": True}
+
+
+def rename_project(conn, project_id, name):
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("a project needs a name")
+    dup = conn.execute("SELECT id FROM projects WHERE name = ? COLLATE NOCASE AND id <> ?",
+                       (name, project_id)).fetchone()
+    if dup:
+        raise ValueError(f"a project called {name!r} already exists")
+    conn.execute("UPDATE projects SET name=? WHERE id=?", (name[:120], project_id))
+    conn.commit()
+    return {"id": project_id, "name": name[:120]}
+
+
+def delete_project(conn, project_id):
+    """Removes the grouping only. Papers, answers, cards and drafts are never touched."""
+    cur = conn.execute("DELETE FROM work_projects WHERE project_id=?", (project_id,))
+    unlinked = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+    conn.commit()
+    return unlinked
+
+
+def work_project_ids(conn, work_id):
+    return [r["project_id"] for r in conn.execute(
+        "SELECT project_id FROM work_projects WHERE work_id=? ORDER BY project_id", (work_id,))]
+
+
+def set_work_projects(conn, work_id, project_ids):
+    """Replace this paper's projects. Unknown/stale ids are dropped, not stored."""
+    known = {r["id"] for r in conn.execute("SELECT id FROM projects")}
+    wanted = {int(p) for p in project_ids} & known
+    have = set(work_project_ids(conn, work_id))
+    for pid in wanted - have:
+        conn.execute("INSERT OR IGNORE INTO work_projects(work_id, project_id) VALUES (?,?)",
+                     (work_id, pid))
+    for pid in have - wanted:
+        conn.execute("DELETE FROM work_projects WHERE work_id=? AND project_id=?",
+                     (work_id, pid))
+    conn.commit()
+    return sorted(wanted)
+
+
+def add_works_to_project(conn, project_id, work_ids):
+    """Bulk filing from the library. Existing links are ignored, so it is safe to re-run."""
+    if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+        raise LookupError("no such project")
+    n = 0
+    for wid in {int(w) for w in work_ids}:
+        cur = conn.execute("INSERT OR IGNORE INTO work_projects(work_id, project_id) VALUES (?,?)",
+                           (wid, project_id))
+        n += max(cur.rowcount, 0)
+    conn.commit()
+    return n
+
+
+def projects_by_work(conn):
+    """{work_id: [{'id','name'}]} — one query for the whole library listing."""
+    out = {}
+    for r in conn.execute(
+            "SELECT wp.work_id, p.id, p.name FROM work_projects wp "
+            "JOIN projects p ON p.id = wp.project_id "
+            "ORDER BY p.ord, p.name COLLATE NOCASE"):
+        out.setdefault(r["work_id"], []).append({"id": r["id"], "name": r["name"]})
+    return out
 
 
 # ---------- answers ----------

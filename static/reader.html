@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reader</title>
-<link rel="stylesheet" href="/static/style.css?v=9">
+<link rel="stylesheet" href="/static/style.css?v=10">
 </head>
 <body>
 <div id="app">
@@ -12,6 +12,8 @@
     <a href="/">←</a>
     <button id="btn-star" title="add to favourites" style="font-size:16px;line-height:1">☆</button>
     <span class="title" id="wtitle">…</span>
+    <span id="wproj" class="wproj"></span>
+    <button id="btn-proj" class="tagbtn" title="projects for this paper">🏷</button>
     <button id="btn-orient" title="Toggle split direction">⇄</button>
     <button id="btn-snap" title="Snapshot a region (s)">✂ Snapshot</button>
     <span class="zoomctl">
@@ -51,6 +53,7 @@
 </div>
 <div id="lightbox"><img id="lbimg" alt=""></div>
 <script src="/static/pdf.js/pdf.min.js"></script>
-<script src="/static/reader.js?v=20"></script>
+<script src="/static/projects.js?v=1"></script>
+<script src="/static/reader.js?v=22"></script>
 </body>
 </html>

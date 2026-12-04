@@ -136,6 +136,15 @@ Each paper gets a **Refs** tab (next to Scratch).
 - **Check** flags grammar/style problems — long sentences, passive voice, hedging, weasel words,
   repeated words, adverb density, inconsistent spelling of the same term. It says *what* is flagged,
   never what to write. Nothing here generates your prose.
+- **Equations** — `∑ Equation` opens a LaTeX box with a live preview (KaTeX, bundled locally, no
+  network): type, pick inline or display, `Insert` (⌘/Ctrl+Enter). Click any equation to edit or
+  delete it. What is stored is the LaTeX source only — an atom
+  `<span class="math" data-tex="…" data-display="0|1">` — so documents stay small, re-render on open,
+  and export as `$…$` / `$$…$$` for pandoc, Word and Obsidian. Snippet buttons insert the common shapes
+  (fraction, √, sub/superscript, ∑ ∏ ∫, ∂, lim, braces, matrix, cases, aligned) with the caret already
+  inside the argument.
+- **Symbols** — `Ω Symbols` is a palette of Greek letters, operators/relations, arrows, marks († ‡ § ¶ Å µ)
+  and real superscript/subscript characters for prose, inserted at the caret without leaving the keyboard.
 - `⤒ Export md` writes `exports/writing/<title>.md` with headings, lists, images, captions and citations.
 - Autosave is the same queued-save as the notes pane: 700 ms debounce, flush on blur/tab-hide, and a
   `pagehide` keepalive write, so the last sentence survives a refresh.
@@ -202,3 +211,7 @@ snapshot is rejected rather than half-applied.
 ## Licence
 
 MIT — see `LICENSE`. Use it, fork it, no warranty.
+
+Bundled third-party assets: **pdf.js** (Apache-2.0) under `static/pdf.js/`, and **KaTeX**
+(MIT, © Khan Academy) under `static/katex/` — `katex.min.js`, `katex.min.css` and the WOFF2 fonts, with
+its licence text alongside. Equations work offline, with no CDN.

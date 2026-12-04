@@ -31,7 +31,7 @@ function scheduleSave(){
 async function saveNow(){
   if (!DRAFT || !dirty) return;
   dirty = false;
-  const html = docEl.innerHTML, title = titleEl.value || 'Untitled';
+  const html = serializeHTML(), title = titleEl.value || 'Untitled';
   try {
     await jput(`/api/drafts/${DRAFT}`, {html, title});
     const w = countWords(docEl.innerText);
@@ -54,7 +54,7 @@ addEventListener('pagehide', () => { if (dirty && DRAFT){
   try { navigator.sendBeacon(`/api/drafts/${DRAFT}/__noop`); } catch (e) {}
   fetch(`/api/drafts/${DRAFT}`, {method: 'PUT', keepalive: true,
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({html: docEl.innerHTML, title: titleEl.value})});
+    body: JSON.stringify({html: serializeHTML(), title: titleEl.value})});
 }});
 document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
 
@@ -98,6 +98,7 @@ async function openDraft(id){
   if (d.detail){ chip('document not found', true); return; }
   docEl.innerHTML = d.html || '';
   normaliseLists(docEl);              // repair lists stored by an older build (stray nested <ol>)
+  renderMath(docEl);                  // KaTeX markup is never stored; it is rebuilt from data-tex
   titleEl.value = d.title || '';
   $('#words').textContent = `${countWords(docEl.innerText)} words`;
   $('#path').textContent = `draft #${d.id}`;
@@ -152,6 +153,9 @@ docEl.addEventListener('input', scheduleSave);
 docEl.addEventListener('blur', () => flush());
 docEl.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's'){ e.preventDefault(); flush(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e'){
+    e.preventDefault(); rememberRange(); openEquation(null); return;
+  }
   // Tab inside a list nests it one level, Shift+Tab lifts it back — the keyboard way to build the
   // outline without reaching for the toolbar. Outside a list Tab keeps its normal focus behaviour.
   if (e.key === 'Tab' && listItemAtCaret()){
@@ -366,6 +370,294 @@ function focusCaption(cap){
   const s = getSelection();
   s.removeAllRanges(); s.addRange(r);
 }
+
+/* ---------- equations (KaTeX) and the symbol palette ---------- */
+/* Only LaTeX is stored. An equation is an atom:
+     <span class="math" data-tex="…" data-display="0|1">source</span>
+   KaTeX renders into it for display, and serializeHTML() strips that markup again before every save:
+   keeping hundreds of KaTeX spans would bloat each save and freeze the equation at whatever KaTeX
+   produced that day. The atom is contenteditable=false, so clicking it opens the equation box
+   instead of trying to edit rendered glyphs. */
+
+function renderMath(root){
+  if (!window.katex) return;
+  for (const el of root.querySelectorAll('.math[data-tex]')){
+    const key = (el.dataset.display === '1' ? 'D|' : 'I|') + el.dataset.tex;
+    if (el.dataset.rendered === key) continue;
+    el.setAttribute('contenteditable', 'false');
+    el.textContent = '';
+    try {
+      katex.render(el.dataset.tex || '', el, {
+        displayMode: el.dataset.display === '1', throwOnError: false, strict: 'ignore',
+        errorColor: '#e06c6c', trust: false,
+      });
+    } catch (err){
+      el.textContent = el.dataset.tex || '';     // never lose the source if KaTeX is unhappy
+    }
+    el.dataset.rendered = key;
+  }
+}
+
+function serializeHTML(){
+  const clone = docEl.cloneNode(true);
+  for (const m of clone.querySelectorAll('.math')){
+    m.textContent = m.dataset.tex || '';
+    m.removeAttribute('data-rendered');
+  }
+  return clone.innerHTML;
+}
+
+let eqEditing = null, eqRange = null, eqDisplay = false, eqTimer = null;
+
+function setEqMode(display){
+  eqDisplay = !!display;
+  $('#eq-inline').classList.toggle('on', !eqDisplay);
+  $('#eq-display').classList.toggle('on', eqDisplay);
+  updateEqPreview();
+}
+
+function updateEqPreview(){
+  const tex = $('#eqtex').value;
+  const prev = $('#eqprev');
+  prev.innerHTML = '';
+  if (!tex.trim()){
+    const p = document.createElement('span');
+    p.className = 'muted';
+    p.style.fontSize = '13px';
+    p.textContent = 'Nothing yet — type LaTeX above.';
+    prev.appendChild(p);
+    return;
+  }
+  if (!window.katex){ prev.textContent = tex; return; }
+  try {
+    katex.render(tex, prev, {displayMode: eqDisplay, throwOnError: false, strict: 'ignore',
+                             errorColor: '#e06c6c', trust: false});
+  } catch (err){ prev.textContent = tex; }
+}
+
+function caretRangeInDoc(){
+  const s = getSelection();
+  if (s.rangeCount && docEl.contains(s.getRangeAt(0).startContainer)) return s.getRangeAt(0).cloneRange();
+  return null;
+}
+
+function openEquation(el){
+  eqEditing = el || null;
+  eqDisplay = el ? el.dataset.display === '1' : eqDisplay;
+  $('#eqtex').value = el ? (el.dataset.tex || '') : '';
+  $('#eq-del').style.display = el ? '' : 'none';
+  $('#eq-insert').textContent = el ? 'Update' : 'Insert';
+  eqRange = el ? null : (caretRangeInDoc() || lastRange);   // where a NEW equation will land
+  toggleSymbols(false);
+  $('#eqbox').classList.add('on');
+  setEqMode(eqDisplay);
+  const ta = $('#eqtex');
+  ta.focus();
+  ta.select();                                  // editing an existing equation: retype or tweak
+}
+
+function closeEquation(){
+  $('#eqbox').classList.remove('on');
+  eqEditing = null;
+  eqRange = null;
+}
+
+function placeNode(node, range){
+  const sel = getSelection();
+  const rng = range && docEl.contains(range.startContainer) ? range : null;
+  if (rng){
+    rng.deleteContents();
+    rng.insertNode(node);
+    rng.setStartAfter(node);
+    rng.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(rng);
+  } else {
+    docEl.appendChild(node);
+    const end = document.createRange();
+    end.selectNodeContents(docEl);
+    end.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(end);
+  }
+}
+
+function commitEquation(){
+  const tex = $('#eqtex').value.trim();
+  const editing = eqEditing;
+  if (!tex){ $('#eqtex').focus(); chip('type the equation first', true); return; }
+  if (editing){
+    editing.dataset.tex = tex;
+    editing.dataset.display = eqDisplay ? '1' : '0';
+    editing.removeAttribute('data-rendered');
+    renderMath(docEl);
+    docEl.focus();
+  } else {
+    const span = document.createElement('span');
+    span.className = 'math';
+    span.dataset.tex = tex;
+    span.dataset.display = eqDisplay ? '1' : '0';
+    span.setAttribute('contenteditable', 'false');
+    span.textContent = tex;
+    placeNode(span, eqRange);
+    renderMath(docEl);
+  }
+  closeEquation();
+  scheduleSave();
+  chip(editing ? 'equation updated' : 'equation inserted');
+}
+
+function deleteEquation(){
+  if (!eqEditing) return;
+  eqEditing.remove();
+  closeEquation();
+  docEl.focus();
+  scheduleSave();
+  chip('equation removed');
+}
+
+$('#btn-eq').onmousedown = e => e.preventDefault();     // keep the caret in the document
+$('#btn-eq').onclick = () => { rememberRange(); openEquation(null); };
+$('#eq-inline').onclick = () => setEqMode(false);
+$('#eq-display').onclick = () => setEqMode(true);
+$('#eq-insert').onclick = commitEquation;
+$('#eq-cancel').onclick = closeEquation;
+$('#eq-del').onclick = deleteEquation;
+$('#eqtex').placeholder = String.raw`\frac{dN}{dt} = rN\left(1-\frac{N}{K}\right)`;
+$('#eqtex').oninput = () => { clearTimeout(eqTimer); eqTimer = setTimeout(updateEqPreview, 120); };
+$('#eqtex').onkeydown = e => {
+  if (e.key === 'Escape'){ e.preventDefault(); closeEquation(); return; }
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)){ e.preventDefault(); commitEquation(); }
+};
+
+/* clicking an equation edits it — the atom swallows ordinary caret placement by design */
+docEl.addEventListener('click', ev => {
+  const m = ev.target.closest ? ev.target.closest('.math[data-tex]') : null;
+  if (!m) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  openEquation(m);
+}, true);
+
+/* LaTeX fragments worth one click: the caret lands where the @ is */
+const EQ_SNIPPETS = [
+  ['a/b', String.raw`\frac{@}{}`],
+  ['√', String.raw`\sqrt{@}`],
+  ['xⁿ', String.raw`^{@}`],
+  ['xₙ', String.raw`_{@}`],
+  ['∑', String.raw`\sum_{i=1}^{n} @`],
+  ['∏', String.raw`\prod_{i=1}^{n} @`],
+  ['∫', String.raw`\int_{a}^{b} @ \, dx`],
+  ['∂', String.raw`\frac{\partial @}{\partial x}`],
+  ['lim', String.raw`\lim_{x \to 0} @`],
+  ['( )', String.raw`\left( @ \right)`],
+  ['[ ]', String.raw`\left[ @ \right]`],
+  ['|x|', String.raw`\left| @ \right|`],
+  ['vec', String.raw`\vec{@}`],
+  ['bar', String.raw`\bar{@}`],
+  ['hat', String.raw`\hat{@}`],
+  ['text', String.raw`\text{@}`],
+  ['matrix', String.raw`\begin{pmatrix} a & b \\ c & d \end{pmatrix}`],
+  ['cases', String.raw`\begin{cases} @ & x > 0 \\ 0 & \text{otherwise} \end{cases}`],
+  ['aligned', String.raw`\begin{aligned} a &= b \\ c &= d \end{aligned}`],
+];
+
+function insertSnippet(tmpl){
+  const ta = $('#eqtex');
+  const at = tmpl.indexOf('@');
+  const text = tmpl.replace('@', '');
+  const s = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
+  const e = ta.selectionEnd == null ? s : ta.selectionEnd;
+  ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
+  const pos = s + (at >= 0 ? at : text.length);
+  ta.focus();
+  ta.setSelectionRange(pos, pos);
+  updateEqPreview();
+}
+for (const [label, tmpl] of EQ_SNIPPETS){
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.title = tmpl.replace('@', '');
+  b.onmousedown = e => e.preventDefault();       // keep the textarea's selection
+  b.onclick = () => insertSnippet(tmpl);
+  $('#eqsnips').appendChild(b);
+}
+
+/* prose symbols: Greek, operators, arrows, marks, sub/superscripts */
+const SYM_GROUPS = [
+  ['Greek', [...'αβγδεζηθικλμνξοπρστυφχψωΔΓΘΛΞΠΣΥΦΨΩ']],
+  ['Operators', ['±', '×', '÷', '·', '⋅', '∗', '≈', '≠', '≤', '≥', '≪', '≫', '≡', '∼', '∝',
+    '∞', '∂', '∇', '∆', '∑', '∏', '∫', '∬', '√', '⌈', '⌉', '⌊', '⌋', '∈', '∉', '⊂', '⊃',
+    '⊆', '⊇', '∪', '∩', '∅', '¬', '∧', '∨', '∀', '∃', '∄', '∴', '∵']],
+  ['Arrows', ['→', '←', '↔', '⇒', '⇐', '⇔', '↦', '↑', '↓', '↕', '⇌', '⇋', '↗', '↘', '↖', '↙']],
+  ['Marks', ['°', 'µ', 'ℓ', 'Å', '†', '‡', '§', '¶', '‰', '′', '″', '½', '¼', '¾', '…', '−', '–', '—']],
+  ['Sub/superscript', [...'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎']],
+];
+
+(function buildPalette(){
+  const box = $('#symbox');
+  for (const [label, chars] of SYM_GROUPS){
+    const wrap = document.createElement('div');
+    const head = document.createElement('div');
+    head.className = 'glabel';
+    head.textContent = label;
+    const row = document.createElement('div');
+    row.className = 'row';
+    for (const ch of chars){
+      const b = document.createElement('button');
+      b.textContent = ch;
+      b.title = 'insert ' + ch;
+      b.onmousedown = e => e.preventDefault();
+      b.onclick = () => insertAtCaret(ch);
+      row.appendChild(b);
+    }
+    wrap.append(head, row);
+    box.appendChild(wrap);
+  }
+})();
+
+function insertAtCaret(text){
+  docEl.focus();
+  const sel = getSelection();
+  if (lastRange && (!sel.rangeCount || !docEl.contains(sel.getRangeAt(0).startContainer))){
+    sel.removeAllRanges();
+    sel.addRange(lastRange);
+  }
+  let ok = false;
+  try { ok = document.execCommand('insertText', false, text); } catch (err) { ok = false; }
+  if (!ok && sel.rangeCount){
+    const rng = sel.getRangeAt(0);
+    rng.deleteContents();
+    rng.insertNode(document.createTextNode(text));
+    rng.collapse(false);
+  }
+  rememberRange();
+  scheduleSave();
+}
+
+function toggleSymbols(force){
+  const box = $('#symbox'), btn = $('#btn-sym');
+  const on = force === undefined ? !box.classList.contains('on') : !!force;
+  box.classList.toggle('on', on);
+  btn.classList.toggle('on', on);
+  if (on){
+    const r = $('#toolbar').getBoundingClientRect();
+    box.style.top = Math.min(r.bottom + 4, window.innerHeight - 140) + 'px';
+  }
+}
+$('#btn-sym').onmousedown = e => e.preventDefault();
+$('#btn-sym').onclick = () => { rememberRange(); toggleSymbols(); };
+document.addEventListener('pointerdown', ev => {
+  const box = $('#symbox');
+  if (!box.classList.contains('on')) return;
+  if (box.contains(ev.target) || ev.target.closest('#btn-sym')) return;
+  toggleSymbols(false);
+}, true);
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Escape') return;
+  if ($('#symbox').classList.contains('on')) toggleSymbols(false);
+  if ($('#eqbox').classList.contains('on')) closeEquation();
+});
 
 /* ---------- links ---------- */
 function normaliseUrl(raw){

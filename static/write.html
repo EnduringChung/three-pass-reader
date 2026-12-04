@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Write</title>
 <link rel="stylesheet" href="/static/style.css?v=8">
+<link rel="stylesheet" href="/static/katex/katex.min.css?v=1">
 <style>
   #wrap2 { display: flex; height: calc(100vh - 52px); }
   #docs { width: 260px; border-right: 1px solid var(--border); overflow: auto; flex: 0 0 auto; }
@@ -64,6 +65,52 @@
   #doc a { color: #7fb2ff; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
   #doc a:hover { background: rgba(127, 178, 255, .12); }
   body.embed #citebox { top: 8px; right: 8px; width: calc(100% - 16px); max-height: 50vh; }
+
+  /* ---------- equations (KaTeX) ---------- */
+  /* The atom holds its LaTeX in data-tex and is rendered by KaTeX. It is contenteditable=false, so
+     a click opens the equation box instead of trying to edit rendered glyphs. */
+  #doc .math { cursor: pointer; border-radius: 3px; padding: 0 2px; }
+  #doc .math:hover { background: rgba(79, 156, 249, .14); }
+  #doc .math[data-display="1"] { display: block; text-align: center; margin: 12px 0; padding: 4px 0; }
+  #doc .math .katex { font-size: 1.06em; }
+  #doc .math:focus { outline: 2px solid var(--accent); }
+
+  #symbox { position: fixed; z-index: 65; left: 8px; right: 8px; max-width: 760px; margin: 0 auto;
+            max-height: 56vh; overflow: auto; background: var(--panel2); border: 1px solid var(--border);
+            border-radius: 8px; box-shadow: 0 10px 30px #000b; padding: 8px 10px; display: none; }
+  #symbox.on { display: block; }
+  #symbox .glabel { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em;
+                    margin: 6px 2px 4px; }
+  #symbox .row { display: flex; flex-wrap: wrap; gap: 3px; }
+  #symbox button { min-width: 32px; padding: 3px 6px; font-size: 15px; line-height: 1.25; }
+  #symbox button:hover { border-color: var(--accent); color: var(--accent); }
+
+  #eqbox { position: fixed; z-index: 66; left: 50%; top: 50%; transform: translate(-50%, -50%);
+           width: min(620px, calc(100vw - 20px)); max-height: 88vh; display: none; flex-direction: column;
+           background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+           box-shadow: 0 16px 50px #000c; padding: 12px; gap: 8px; }
+  #eqbox.on { display: flex; }
+  #eqbox .eq-head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  #eqbox .eq-modes { display: flex; gap: 4px; margin-left: auto; }
+  #eqbox .eq-modes button { padding: 4px 10px; font-size: 12px; }
+  #eqbox .eq-modes button.on { border-color: var(--accent); color: var(--accent);
+                               background: rgba(79, 156, 249, .12); }
+  #eqtex { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: 14px;
+           min-height: 76px; height: 96px; resize: vertical; line-height: 1.5; }
+  #eqprev { min-height: 54px; max-height: 26vh; overflow: auto; background: var(--panel);
+            border: 1px solid var(--border); border-radius: 6px; padding: 10px; text-align: center;
+            font-size: 18px; }
+  #eqsnips { display: flex; flex-wrap: wrap; gap: 4px; }
+  #eqsnips button { padding: 3px 8px; font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+  #eqbox .eq-foot { display: flex; align-items: center; gap: 8px; }
+  #eqbox .eq-foot .muted { flex: 1; font-size: 11.5px; line-height: 1.35; }
+  #eq-del { color: var(--orange); }
+  @media (pointer: coarse) {
+    #symbox button { min-width: 42px; padding: 8px 9px; font-size: 17px; }
+    #eqbox { padding: 14px; }
+    #eqtex { font-size: 16px; height: 120px; }
+    #eqbox .eq-foot button { padding: 9px 14px; }
+  }
 </style>
 </head>
 <body>
@@ -116,6 +163,9 @@
       <button id="btn-cite" title="Insert citation">❞ Cite</button>
       <button id="btn-bib" title="Generate reference list">≡ Bibliography</button>
       <span class="sep"></span>
+      <button id="btn-eq" title="Insert an equation (Ctrl+Shift+E)">∑ Equation</button>
+      <button id="btn-sym" title="Greek letters, operators, arrows, sub/superscripts">Ω Symbols</button>
+      <span class="sep"></span>
       <button id="btn-style" title="Toggle citation style">(Author, year)</button>
       <button id="btn-check" title="Check grammar / style">✓ Check</button>
       <span class="sep"></span>
@@ -132,8 +182,30 @@
   <input id="citeq" placeholder="Search references and papers…">
   <div id="citeresults"></div>
 </div>
+<div id="symbox" role="dialog" aria-label="Symbols"></div>
+
+<div id="eqbox" role="dialog" aria-modal="true" aria-label="Equation">
+  <div class="eq-head">
+    <b>Equation</b>
+    <span class="eq-modes">
+      <button id="eq-inline" class="on" title="inside a sentence">Inline</button>
+      <button id="eq-display" title="on its own line, centred">Display</button>
+    </span>
+  </div>
+  <textarea id="eqtex" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off"
+    placeholder="Type LaTeX — the preview below updates as you type"></textarea>
+  <div id="eqprev"></div>
+  <div id="eqsnips"></div>
+  <div class="eq-foot">
+    <button id="eq-del" style="display:none" title="remove this equation">Delete</button>
+    <span class="muted">Click an equation to edit it · Esc closes · ⌘/Ctrl+Enter inserts</span>
+    <button id="eq-cancel">Cancel</button>
+    <button id="eq-insert" class="primary">Insert</button>
+  </div>
+</div>
 <input type="file" id="imgfile" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
 
-<script src="/static/write.js?v=13"></script>
+<script src="/static/katex/katex.min.js"></script>
+<script src="/static/write.js?v=14"></script>
 </body>
 </html>

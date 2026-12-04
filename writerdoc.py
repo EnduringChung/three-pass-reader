@@ -23,7 +23,9 @@ ALLOWED_ATTRS = {
     "a": {"href"},
     # execCommand expresses bold/italic/alignment as inline styles on span/div, so a whitelist
     # that drops `style` silently loses the user's formatting. Only these declarations survive.
-    "span": {"style"},
+    # `class`/`data-tex`/`data-display` carry an equation: the editor stores the LaTeX source and
+    # re-renders it with KaTeX, so the rendered markup is never trusted (see _math_span).
+    "span": {"style", "class", "data-tex", "data-display", "contenteditable"},
     "div": {"style"},
     "p": {"style"},
     # ordered lists carry their marker style: 1 / a / A / i / I. `start` survives a split list so
@@ -34,6 +36,10 @@ ALLOWED_ATTRS = {
 }
 LIST_TYPES = {"1", "a", "A", "i", "I"}
 LIST_START = re.compile(r"^\d{1,4}$")
+# classes an element may carry: only the equation atom has one, so anything else is dropped
+ALLOWED_CLASSES = {"math"}
+MATH_TEX_MAX = 4000
+
 STYLE_PROPS = {
     "font-weight": {"bold", "bolder", "normal", "600", "700", "800", "900"},
     "font-style": {"italic", "normal", "oblique"},
@@ -66,10 +72,27 @@ class _Sanitizer(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.out = []
         self.stack = []
+        self.math_depth = 0     # inside an equation atom: its rendered markup is dropped, not parsed
 
     # --- helpers ---------------------------------------------------------
+    def _math_span(self, attrs):
+        """(tex, display) when this span is an equation atom, else None.
+
+        The atom stores LaTeX in `data-tex`; whatever the browser left inside it is KaTeX's own
+        markup (hundreds of spans with inline styles) and must never reach the database. The stored
+        form is rebuilt from the source alone, so a stored document is always re-renderable.
+        """
+        d = {(k or "").lower(): v for k, v in attrs}
+        if "math" not in (d.get("class") or "").split():
+            return None
+        tex = (d.get("data-tex") or "").strip()
+        if not tex or len(tex) > MATH_TEX_MAX:
+            return None
+        return tex, ("1" if (d.get("data-display") or "").strip() == "1" else "0")
+
     def _attrs(self, tag, attrs):
         allowed = ALLOWED_ATTRS.get(tag, set())
+        math = self._math_span(attrs) if tag == "span" else None
         kept = []
         for k, v in attrs:
             if k and k.lower() == "style":
@@ -83,6 +106,28 @@ class _Sanitizer(HTMLParser):
             if k in ("src", "href"):
                 if BAD_URL.match(v) or not SAFE_URL.match(v.strip()):
                     continue
+            if k == "class":
+                tokens = [t for t in v.split() if t in ALLOWED_CLASSES]
+                # a "math" class without usable source is a broken atom, not an equation: dropping
+                # the class keeps it from being exported as `$…$` later
+                if "math" in tokens and not math:
+                    tokens = [t for t in tokens if t != "math"]
+                if tokens:
+                    kept.append(f'class="{" ".join(tokens)}"')
+                continue
+            if k == "data-tex":
+                tex = v.strip()
+                if tex and len(tex) <= MATH_TEX_MAX:
+                    kept.append(f'data-tex="{html.escape(tex, quote=True)}"')
+                continue
+            if k == "data-display":
+                if math:
+                    kept.append(f'data-display="{"1" if v.strip() == "1" else "0"}"')
+                continue
+            if k == "contenteditable":
+                if math and v.strip().lower() == "false":
+                    kept.append('contenteditable="false"')
+                continue
             if tag == "ol" and k == "type" and v.strip() not in LIST_TYPES:
                 continue                                  # arbitrary CSS/JS never reaches a list marker
             if tag == "ol" and k == "start" and not LIST_START.match(v.strip()):
@@ -93,8 +138,21 @@ class _Sanitizer(HTMLParser):
     # --- parser hooks ----------------------------------------------------
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
+        if self.math_depth:
+            if tag not in VOID_TAGS:
+                self.math_depth += 1
+            return
         if tag not in ALLOWED_TAGS:
             return                                   # unwrap: children/text still flow through
+        if tag == "span":
+            math = self._math_span(attrs)
+            if math:
+                tex, display = math
+                esc = html.escape(tex, quote=True)
+                self.out.append(f'<span class="math" data-tex="{esc}" data-display="{display}" '
+                                f'contenteditable="false">{html.escape(tex)}</span>')
+                self.math_depth = 1                  # skip the rendered KaTeX tree that follows
+                return
         tag = FOLD.get(tag, tag)
         if tag in VOID_TAGS:
             self.out.append(f"<{tag}{self._attrs(tag, attrs)}>")
@@ -106,6 +164,9 @@ class _Sanitizer(HTMLParser):
         self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
+        if self.math_depth:
+            self.math_depth -= 1
+            return
         tag = FOLD.get(tag.lower(), tag.lower())
         if tag in VOID_TAGS or tag not in self.stack:
             return
@@ -116,6 +177,8 @@ class _Sanitizer(HTMLParser):
                 break
 
     def handle_data(self, data):
+        if self.math_depth:
+            return                                   # the atom's own text is rebuilt from data-tex
         self.out.append(html.escape(data, quote=False))
 
     def close(self):
@@ -154,6 +217,30 @@ def word_count(plain):
 
 # ---------- markdown (export) ----------
 
+# An equation atom, as the sanitiser stores it: LaTeX in data-tex, text content = the same source.
+_MATH_SPAN = re.compile(r"(?is)<span\b([^>]*)>(.*?)</span>")
+
+
+def _attr_value(attrs, name):
+    m = re.search(rf'(?i)\b{re.escape(name)}="([^"]*)"', attrs or "")
+    return html.unescape(m.group(1)) if m else None
+
+
+def _math_md(m):
+    """`<span class="math" data-tex="…">` → `$…$`, display equations → `$$…$$` on their own lines."""
+    attrs, body = m.group(1), m.group(2)
+    if "math" not in (_attr_value(attrs, "class") or "").split():
+        return m.group(0)
+    tex = (_attr_value(attrs, "data-tex") or "").strip()   # no source: not an equation, leave text
+    if not tex:
+        return m.group(0)
+    if "$$" in tex:                       # already written as a display block by the author
+        return f"\n\n{tex}\n\n"
+    if _attr_value(attrs, "data-display") == "1":
+        return f"\n\n$$\n{tex}\n$$\n\n"
+    return f"${tex}$"
+
+
 def to_markdown(safe_html, base_url=""):
     """Small, predictable HTML→markdown for export. Not a general converter."""
     md = safe_html or ""
@@ -172,6 +259,9 @@ def to_markdown(safe_html, base_url=""):
                 lambda m: f"\n![{_strip(m.group(2)) or 'figure'}]({m.group(1)})\n\n{_strip(m.group(2))}\n", md)
     md = re.sub(r"(?is)<img[^>]*src=\"([^\"]+)\"[^>]*/?>", r"\n![](\1)\n", md)
     md = re.sub(r"(?is)<figcaption[^>]*>(.*?)</figcaption>", r"\n*\1*\n", md)
+    # equations before any tag stripping: LaTeX lives in data-tex, and `$…$` / `$$…$$` is what
+    # pandoc, Obsidian and Word's equation import understand
+    md = _MATH_SPAN.sub(_math_md, md)
     md = re.sub(r"(?is)<table[^>]*>(.*?)</table>", _table_md, md)
     md = re.sub(r"(?is)<blockquote[^>]*>(.*?)</blockquote>", r"\n> \1\n", md)
     md = re.sub(r"(?is)<hr[^>]*>", "\n---\n", md)

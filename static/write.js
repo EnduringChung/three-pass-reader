@@ -97,6 +97,7 @@ async function openDraft(id){
   const d = await api(`/api/drafts/${id}`);
   if (d.detail){ chip('document not found', true); return; }
   docEl.innerHTML = d.html || '';
+  scrubDocFormatting(docEl);           // what the sanitiser would drop must never be visible in the first place
   normaliseLists(docEl);              // repair lists stored by an older build (stray nested <ol>)
   renderMath(docEl);                  // KaTeX markup is never stored; it is rebuilt from data-tex
   titleEl.value = d.title || '';
@@ -291,14 +292,89 @@ function nest(dir){
 }
 $('#listtype').onmousedown = () => rememberRange();       // keep the caret we are about to restyle
 $('#listtype').onchange = e => applyListType(e.target.value);
-docEl.addEventListener('paste', e => {
-  // paste as plain paragraphs: Word/Google Docs HTML never reaches the sanitiser in the first place
-  e.preventDefault();
-  const text = (e.clipboardData || window.clipboardData).getData('text/plain') || '';
-  const html = text.split(/\n{2,}/).map(p => `<p>${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('');
-  document.execCommand('insertHTML', false, html);
+/* Paste arrives as plain paragraphs — but a DRAG-AND-DROP does not, and on iPad (two apps side by
+   side) that is the easy way to move text. Dropped HTML carries class="muted", colours, fonts from
+   wherever it came; the server's sanitiser drops all of that on save, so the text would look styled
+   until the next open and then silently turn back to normal. Same plain-text treatment for both. */
+function insertPlainText(text){
+  const html = String(text || '').split(/\n{2,}/)
+    .map(p => `<p>${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('');
+  if (!html) return;
+  let ok = false;
+  try { ok = document.execCommand('insertHTML', false, html); } catch (err) { ok = false; }
+  if (!ok) insertHtmlByRange(html);       // execCommand needs focus; a drop can arrive without it
   scheduleSave();
+}
+
+function insertHtmlByRange(html){
+  const sel = getSelection();
+  const rng = sel.rangeCount ? sel.getRangeAt(0) : null;
+  if (!rng || !docEl.contains(rng.startContainer)){
+    docEl.insertAdjacentHTML('beforeend', html);
+    return;
+  }
+  rng.deleteContents();
+  const frag = rng.createContextualFragment(html);
+  const last = frag.lastChild;
+  rng.insertNode(frag);
+  if (last){
+    rng.setStartAfter(last);
+    rng.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(rng);
+  }
+}
+docEl.addEventListener('paste', e => {
+  e.preventDefault();
+  insertPlainText((e.clipboardData || window.clipboardData).getData('text/plain'));
 });
+docEl.addEventListener('drop', e => {
+  e.preventDefault();                     // also stops a dropped .pdf from navigating this pane away
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  const text = dt.getData('text/plain');
+  if (!text) return;                      // files go through 🖼 Image
+  if (document.caretRangeFromPoint){
+    const rng = document.caretRangeFromPoint(e.clientX, e.clientY);
+    if (rng && docEl.contains(rng.startContainer)){
+      const s = getSelection();
+      s.removeAllRanges();
+      s.addRange(rng);
+    }
+  }
+  insertPlainText(text);
+});
+
+/* ---------- make the editor agree with the sanitiser ---------- */
+/* The server keeps only a handful of inline properties (see writerdoc.STYLE_PROPS) and only the
+   `math` class. Anything else — a colour, a font, `class="muted"` carried in from elsewhere — is
+   visibly there until the next save, then gone, which reads as "the app greyed out my rows for no
+   reason". Washing it out on open means what you see is what gets stored. */
+const STYLE_KEEP = {
+  'font-weight': ['bold', 'bolder', 'normal', '600', '700', '800', '900'],
+  'font-style': ['italic', 'normal', 'oblique'],
+  'text-decoration': ['underline', 'line-through', 'none'],
+  'text-decoration-line': ['underline', 'line-through'],
+  'text-align': ['left', 'right', 'center', 'justify'],
+};
+
+function scrubDocFormatting(root){
+  for (const el of root.querySelectorAll('[class]')){
+    if (el.classList.contains('math')) el.setAttribute('class', 'math');
+    else el.removeAttribute('class');
+  }
+  for (const el of root.querySelectorAll('[style]')){
+    const keep = [];
+    for (const prop of [...el.style]){
+      const allowed = STYLE_KEEP[prop];
+      if (!allowed) continue;
+      const v = (el.style.getPropertyValue(prop) || '').trim().toLowerCase();
+      if (allowed.includes(v)) keep.push(`${prop}: ${v}`);
+    }
+    if (keep.length) el.setAttribute('style', keep.join('; '));
+    else el.removeAttribute('style');
+  }
+}
 
 /* ---------- images ---------- */
 $('#btn-img').onclick = () => $('#imgfile').click();
